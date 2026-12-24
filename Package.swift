@@ -11,5 +11,6 @@ let package = Package(
     targets: [
         .target(name: "SubPulseCore"),
         .executableTarget(name: "SubPulseApp", dependencies: ["SubPulseCore"]),
+        .testTarget(name: "SubPulseCoreTests", dependencies: ["SubPulseCore"]),
     ]
 )
