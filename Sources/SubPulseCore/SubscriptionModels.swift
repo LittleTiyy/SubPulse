@@ -143,6 +143,22 @@ public enum SubscriptionLoginMethod: String, Codable, CaseIterable, Identifiable
     }
 }
 
+public enum SplitMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case none
+    case equal
+    case custom
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .none: return "不拆分"
+        case .equal: return "按人数均分"
+        case .custom: return "自定义实付"
+        }
+    }
+}
+
 public struct AISubscriptionLink: Codable, Equatable, Sendable {
     public var provider: String
     public var accountID: String?
@@ -176,6 +192,9 @@ public struct SubscriptionItem: Codable, Identifiable, Equatable, Sendable {
     public var loginAccount: String?
     public var paymentMethod: String?
     public var splitCount: Int
+    public var splitMode: SplitMode?
+    public var customSplitAmount: Double?
+    public var customSplitCurrencyCode: String?
     public var manageURL: String?
     public var note: String?
     public var brandColorHex: String?
@@ -205,6 +224,9 @@ public struct SubscriptionItem: Codable, Identifiable, Equatable, Sendable {
         loginAccount: String? = nil,
         paymentMethod: String? = nil,
         splitCount: Int = 1,
+        splitMode: SplitMode? = nil,
+        customSplitAmount: Double? = nil,
+        customSplitCurrencyCode: String? = nil,
         manageURL: String? = nil,
         note: String? = nil,
         brandColorHex: String? = nil,
@@ -233,6 +255,20 @@ public struct SubscriptionItem: Codable, Identifiable, Equatable, Sendable {
         self.loginAccount = loginAccount
         self.paymentMethod = paymentMethod
         self.splitCount = max(1, splitCount)
+        self.splitMode = splitMode
+        if let custom = customSplitAmount, custom.isFinite, custom >= 0 {
+            self.customSplitAmount = custom
+        } else {
+            self.customSplitAmount = nil
+        }
+        let normalizedCustomCurrency = customSplitCurrencyCode?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased()
+        if let customCurr = normalizedCustomCurrency, !customCurr.isEmpty, customCurr != self.currencyCode {
+            self.customSplitCurrencyCode = customCurr
+        } else {
+            self.customSplitCurrencyCode = nil
+        }
         self.manageURL = manageURL
         self.note = note
         self.brandColorHex = brandColorHex
@@ -242,9 +278,38 @@ public struct SubscriptionItem: Codable, Identifiable, Equatable, Sendable {
         self.updatedAt = updatedAt
     }
 
-    /// Personal share after splitting (e.g. family plan).
+    public var resolvedSplitMode: SplitMode {
+        if let mode = splitMode { return mode }
+        if customSplitAmount != nil { return .custom }
+        return splitCount > 1 ? .equal : .none
+    }
+
+    public var isSharedSplit: Bool {
+        resolvedSplitMode != .none
+    }
+
+    public var effectiveCurrencyCode: String {
+        if resolvedSplitMode == .custom,
+           let customCurr = customSplitCurrencyCode?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+           !customCurr.isEmpty {
+            return customCurr
+        }
+        return currencyCode
+    }
+
+    /// Personal share after splitting (e.g. family plan or custom carpool amount).
     public var effectiveAmount: Double {
-        amount / Double(max(1, splitCount))
+        switch resolvedSplitMode {
+        case .none:
+            return amount
+        case .equal:
+            return amount / Double(max(1, splitCount))
+        case .custom:
+            if let custom = customSplitAmount, custom.isFinite, custom >= 0 {
+                return custom
+            }
+            return amount
+        }
     }
 
     public var cycleBadge: String {
@@ -311,12 +376,12 @@ public struct SubscriptionItem: Codable, Identifiable, Equatable, Sendable {
 
     public func monthlyEquivalent(in displayCurrency: String, rates: ExchangeRateSnapshot) -> Double {
         guard !isPaused else { return 0 }
-        let converted = rates.convert(amount: effectiveAmount, from: currencyCode, to: displayCurrency)
+        let converted = rates.convert(amount: effectiveAmount, from: effectiveCurrencyCode, to: displayCurrency)
         return converted * cycle.monthlyMultiplier(customDays: customCycleDays)
     }
 
     public func convertedEffectiveAmount(in displayCurrency: String, rates: ExchangeRateSnapshot) -> Double {
-        rates.convert(amount: effectiveAmount, from: currencyCode, to: displayCurrency)
+        rates.convert(amount: effectiveAmount, from: effectiveCurrencyCode, to: displayCurrency)
     }
 
     /// Returns all billing occurrences within [startDate, endDate).
@@ -404,6 +469,7 @@ public struct SubscriptionAnalyticsReport: Equatable, Sendable {
     public var byChannel: [SpendBreakdownRow]
     public var byCurrency: [SpendBreakdownRow]
     public var byCycle: [SpendBreakdownRow]
+    public var bySubscription: [SpendBreakdownRow]
 
     public static func build(
         items: [SubscriptionItem],
@@ -499,7 +565,7 @@ public struct SubscriptionAnalyticsReport: Equatable, Sendable {
             color: { $0.contains("App Store") ? "0EA5E9" : $0.contains("官网") ? "6366F1" : $0.contains("拼车") ? "22C55E" : "64748B" }
         )
         let byCurr = breakdown(
-            key: \.currencyCode,
+            key: \.effectiveCurrencyCode,
             title: { $0 },
             color: { $0 == "USD" ? "3B82F6" : $0 == "CNY" ? "EF4444" : $0 == "JPY" ? "F59E0B" : "8B5CF6" }
         )
@@ -508,6 +574,17 @@ public struct SubscriptionAnalyticsReport: Equatable, Sendable {
             title: \.title,
             color: { $0 == .monthly ? "3B82F6" : $0 == .yearly ? "F59E0B" : "10B981" }
         )
+        let bySub: [SpendBreakdownRow] = active.map { item in
+            let monthly = item.monthlyEquivalent(in: displayCurrency, rates: rates)
+            return SpendBreakdownRow(
+                id: item.id.uuidString,
+                title: item.name,
+                amount: monthly,
+                share: monthlyEq > 0 ? monthly / monthlyEq : 0,
+                count: 1,
+                colorHex: item.brandColorHex ?? item.category.colorHex
+            )
+        }.sorted { $0.amount > $1.amount }
 
         return Self(
             displayCurrency: displayCurrency,
@@ -526,7 +603,8 @@ public struct SubscriptionAnalyticsReport: Equatable, Sendable {
             byCategory: byCat,
             byChannel: byChan,
             byCurrency: byCurr,
-            byCycle: byCyc
+            byCycle: byCyc,
+            bySubscription: bySub
         )
     }
 }

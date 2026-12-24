@@ -19,6 +19,8 @@ struct SubPulseDashboardView: View {
         .sheet(isPresented: $store.showEditor) {
             SubscriptionEditorSheet(
                 model: store.editorModel,
+                displayCurrency: store.displayCurrency,
+                exchangeRates: store.exchangeRates,
                 onSave: { store.saveEditor() },
                 onCancel: { store.showEditor = false }
             )
@@ -97,7 +99,7 @@ struct SubPulseDashboardView: View {
             if store.selectedTab == 0 {
                 SubscriptionListSection(store: store, report: report)
             } else {
-                SubscriptionAnalyticsSection(store: store, report: report)
+                SubscriptionAnalyticsSection(store: store, fullReport: report)
             }
         }
     }
@@ -127,7 +129,7 @@ private struct SubscriptionListSection: View {
             return true
         }.sorted { lhs, rhs in
             if lhs.isPaused != rhs.isPaused { return !lhs.isPaused }
-            return lhs.daysUntilRenewal() < rhs.daysUntilRenewal()
+            return lhs.daysUntilRenewal(reference: store.currentDate) < rhs.daysUntilRenewal(reference: store.currentDate)
         }
     }
 
@@ -242,7 +244,7 @@ private struct SubscriptionListSection: View {
     }
 
     private func subscriptionCard(_ item: SubscriptionItem) -> some View {
-        let days = item.daysUntilRenewal()
+        let days = item.daysUntilRenewal(reference: store.currentDate)
         let monthly = item.monthlyEquivalent(in: store.displayCurrency, rates: store.exchangeRates)
 
         return VStack(alignment: .leading, spacing: 10) {
@@ -301,9 +303,7 @@ private struct SubscriptionListSection: View {
                             Text("/月").font(.system(size: 11)).foregroundStyle(SPTheme.secondary)
                         }
                     }
-                    let origText = store.formatOriginal(item.effectiveAmount, currencyCode: item.currencyCode)
-                    let splitSuffix = item.splitCount > 1 ? " (1/\(item.splitCount))" : ""
-                    Text("原价 \(origText) \(item.currencyCode) / \(item.cycleBadge)\(splitSuffix)")
+                    Text(priceSubtitle(for: item))
                         .font(.system(size: 11).monospacedDigit())
                         .foregroundStyle(SPTheme.muted)
                 }
@@ -343,13 +343,66 @@ private struct SubscriptionListSection: View {
         }
         .spCard(padding: 15)
     }
+
+    private func priceSubtitle(for item: SubscriptionItem) -> String {
+        switch item.resolvedSplitMode {
+        case .none:
+            let origText = store.formatOriginal(item.effectiveAmount, currencyCode: item.currencyCode)
+            return "原价 \(origText) \(item.currencyCode) / \(item.cycleBadge)"
+        case .equal:
+            let shareText = store.formatOriginal(item.effectiveAmount, currencyCode: item.currencyCode)
+            let totalText = store.formatOriginal(item.amount, currencyCode: item.currencyCode)
+            return "实付 \(shareText) \(item.currencyCode) / \(item.cycleBadge) (总 \(totalText) · 1/\(item.splitCount))"
+        case .custom:
+            let shareText = store.formatOriginal(item.effectiveAmount, currencyCode: item.effectiveCurrencyCode)
+            let peopleText = item.splitCount > 1 ? "\(item.splitCount)人拼车·自填" : "拼车自填"
+            if item.amount > 0 {
+                let totalCurrSuffix = item.effectiveCurrencyCode != item.currencyCode ? " \(item.currencyCode)" : ""
+                let totalText = "总 \(store.formatOriginal(item.amount, currencyCode: item.currencyCode))\(totalCurrSuffix)"
+                return "实付 \(shareText) \(item.effectiveCurrencyCode) / \(item.cycleBadge) (\(totalText) · \(peopleText))"
+            }
+            return "实付 \(shareText) \(item.effectiveCurrencyCode) / \(item.cycleBadge) (\(peopleText))"
+        }
+    }
 }
 
 private struct SubscriptionAnalyticsSection: View {
     @ObservedObject var store: SubPulseStore
-    let report: SubscriptionAnalyticsReport
+    let fullReport: SubscriptionAnalyticsReport
+
+    private var availableCategories: [String] {
+        ["全部"] + SubscriptionCategory.allCases.map(\.title)
+    }
+
+    private var availableAnalyticsChannels: [String] {
+        var result = ["全部"]
+        var hasEmpty = false
+        for item in store.activeSubscriptions {
+            if let ch = item.displayChannel {
+                if !result.contains(ch) { result.append(ch) }
+            } else {
+                hasEmpty = true
+            }
+        }
+        if hasEmpty { result.append("未填写渠道") }
+        return result
+    }
+
+    private var availableAnalyticsCycles: [String] {
+        var result = ["全部"]
+        for item in store.activeSubscriptions {
+            let title = item.cycle.title
+            if !result.contains(title) { result.append(title) }
+        }
+        return result
+    }
 
     var body: some View {
+        let report = store.filteredAnalytics()
+        let candidates = store.analyticsDimensionMatchedItems
+        let selectedItems = store.analyticsFilteredItems
+        let hasExcludedInCandidates = candidates.contains { store.analyticsExcludedIDs.contains($0.id) }
+
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
@@ -357,6 +410,128 @@ private struct SubscriptionAnalyticsSection: View {
                     Spacer()
                     Text("统计币种：\(store.displayCurrency) · 汇率：\(store.exchangeRates.source)")
                         .font(.system(size: 11)).foregroundStyle(SPTheme.muted)
+                }
+
+                // Subscription filter bar for analytics
+                HStack(spacing: 8) {
+                    filterMenu(
+                        prefix: "分类",
+                        selection: store.analyticsCategoryFilter,
+                        options: availableCategories
+                    ) { store.analyticsCategoryFilter = $0 }
+
+                    filterMenu(
+                        prefix: "渠道",
+                        selection: store.analyticsChannelFilter,
+                        options: availableAnalyticsChannels
+                    ) { store.analyticsChannelFilter = $0 }
+
+                    filterMenu(
+                        prefix: "周期",
+                        selection: store.analyticsCycleFilter,
+                        options: availableAnalyticsCycles
+                    ) { store.analyticsCycleFilter = $0 }
+
+                    SPWarmIconButton(
+                        systemName: store.showAnalyticsFilterPanel
+                            ? "line.3.horizontal.decrease.circle.fill"
+                            : "line.3.horizontal.decrease.circle",
+                        title: "自选订阅 \(selectedItems.count)/\(candidates.count)",
+                        active: store.showAnalyticsFilterPanel || hasExcludedInCandidates,
+                        helpText: "展开或收起订阅多选清单"
+                    ) {
+                        store.showAnalyticsFilterPanel.toggle()
+                    }
+
+                    Spacer()
+
+                    if store.isAnalyticsFiltered {
+                        Button("重置筛选") { store.resetAnalyticsFilters() }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(SPTheme.terraDeep)
+                    }
+                }
+
+                // Collapsible multi-select subscription checklist
+                if store.showAnalyticsFilterPanel {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("勾选纳入本次分析的订阅（已选 \(selectedItems.count) / \(candidates.count) 项）")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(SPTheme.text)
+                            Spacer()
+                            HStack(spacing: 12) {
+                                Button("全选") { store.selectAllAnalyticsCandidates() }
+                                    .buttonStyle(.plain)
+                                    .foregroundStyle(SPTheme.sageDeep)
+                                Button("反选") { store.invertAnalyticsCandidates() }
+                                    .buttonStyle(.plain)
+                                    .foregroundStyle(SPTheme.sageDeep)
+                                Button("清空") { store.clearAllAnalyticsCandidates() }
+                                    .buttonStyle(.plain)
+                                    .foregroundStyle(SPTheme.terraDeep)
+                                Button("收起") { store.showAnalyticsFilterPanel = false }
+                                    .buttonStyle(.plain)
+                                    .foregroundStyle(SPTheme.secondary)
+                            }
+                            .font(.system(size: 11, weight: .medium))
+                        }
+
+                        if candidates.isEmpty {
+                            Text("当前维度条件下暂无生效订阅")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(SPTheme.muted)
+                                .padding(.vertical, 8)
+                        } else {
+                            let cols = [
+                                GridItem(.flexible(), spacing: 8),
+                                GridItem(.flexible(), spacing: 8),
+                                GridItem(.flexible(), spacing: 8)
+                            ]
+                            LazyVGrid(columns: cols, spacing: 8) {
+                                ForEach(candidates) { item in
+                                    let isSelected = store.isIncludedInAnalytics(item.id)
+                                    let monthly = item.monthlyEquivalent(in: store.displayCurrency, rates: store.exchangeRates)
+                                    Button {
+                                        store.toggleAnalyticsSelection(item.id)
+                                    } label: {
+                                        HStack(spacing: 8) {
+                                            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                                .font(.system(size: 13))
+                                                .foregroundStyle(isSelected ? SPTheme.sage : SPTheme.muted)
+                                            SubscriptionBrandIconView(item: item, size: 22)
+                                            VStack(alignment: .leading, spacing: 1) {
+                                                Text(item.name)
+                                                    .font(.system(size: 11.5, weight: .semibold))
+                                                    .foregroundStyle(SPTheme.text)
+                                                    .lineLimit(1)
+                                                Text("\(item.cycleBadge) · \(store.formatDisplay(monthly))/月")
+                                                    .font(.system(size: 10).monospacedDigit())
+                                                    .foregroundStyle(SPTheme.muted)
+                                                    .lineLimit(1)
+                                            }
+                                            Spacer(minLength: 0)
+                                        }
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 7)
+                                        .background(
+                                            isSelected ? SPTheme.sageTint.opacity(0.55) : SPTheme.bg,
+                                            in: RoundedRectangle(cornerRadius: 9)
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 9)
+                                                .strokeBorder(isSelected ? SPTheme.accentBorder : SPTheme.border)
+                                        )
+                                        .opacity(isSelected ? 1.0 : 0.65)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                    .spCard(padding: 14)
                 }
 
                 HStack(spacing: 12) {
@@ -370,12 +545,27 @@ private struct SubscriptionAnalyticsSection: View {
                         value: store.formatDisplay(store.analyticsPeriodMode == 0 ? report.monthlyEquivalentTotal : report.yearlyEquivalentTotal),
                         sub: store.analyticsPeriodMode == 0 ? "年付订阅已按 1/12 摊平" : "月均 \(store.formatDisplay(report.monthlyEquivalentTotal))"
                     )
-                    kpiBox(
-                        title: "AI 订阅支出占比",
-                        value: "\(Int((report.aiShare * 100).rounded()))%",
-                        sub: "AI 月均 \(store.formatDisplay(report.aiMonthlyTotal))",
-                        accent: SPTheme.sageDeep
-                    )
+                    if store.isAnalyticsFiltered {
+                        let shareOfTotal = fullReport.monthlyEquivalentTotal > 0
+                            ? report.monthlyEquivalentTotal / fullReport.monthlyEquivalentTotal
+                            : 0
+                        let savedMonthly = max(0, fullReport.monthlyEquivalentTotal - report.monthlyEquivalentTotal)
+                        let periodMult = store.analyticsPeriodMode == 1 ? 12.0 : 1.0
+                        let suffix = store.analyticsPeriodMode == 1 ? "/年" : "/月"
+                        kpiBox(
+                            title: "已选占全部支出",
+                            value: "\(Int((shareOfTotal * 100).rounded()))%",
+                            sub: "已选 \(report.activeCount)/\(fullReport.activeCount) 项 · 其余 \(store.formatDisplay(savedMonthly * periodMult))\(suffix)",
+                            accent: SPTheme.sageDeep
+                        )
+                    } else {
+                        kpiBox(
+                            title: "AI 订阅支出占比",
+                            value: "\(Int((report.aiShare * 100).rounded()))%",
+                            sub: "AI 月均 \(store.formatDisplay(report.aiMonthlyTotal))",
+                            accent: SPTheme.sageDeep
+                        )
+                    }
                 }
 
                 HStack(alignment: .top, spacing: 14) {
@@ -388,25 +578,32 @@ private struct SubscriptionAnalyticsSection: View {
                             SPTag(text: "陶土橙 = 年付高峰月", fg: SPTheme.terraDeep, bg: SPTheme.terraTint)
                         }
 
-                        let maxVal = max(1.0, report.cashflow12Months.map(\.amount).max() ?? 1.0)
-                        HStack(alignment: .bottom, spacing: 7) {
-                            ForEach(report.cashflow12Months) { pt in
-                                let ratio = pt.amount / maxVal
-                                VStack(spacing: 4) {
-                                    Text(shortAmount(pt.amount))
-                                        .font(.system(size: 9.5).monospacedDigit())
-                                        .foregroundStyle(SPTheme.secondary)
-                                        .lineLimit(1)
-                                    RoundedRectangle(cornerRadius: 5)
-                                        .fill(pt.hasAnnualSpike ? SPTheme.terra : SPTheme.sage)
-                                        .frame(height: max(8, CGFloat(ratio) * 116))
-                                    Text(pt.label).font(.system(size: 10)).foregroundStyle(SPTheme.muted)
+                        if report.activeCount == 0 {
+                            Text("请至少勾选 1 项订阅以查看现金流预测")
+                                .font(.system(size: 12))
+                                .foregroundStyle(SPTheme.muted)
+                                .frame(maxWidth: .infinity, minHeight: 156)
+                        } else {
+                            let maxVal = max(1.0, report.cashflow12Months.map(\.amount).max() ?? 1.0)
+                            HStack(alignment: .bottom, spacing: 7) {
+                                ForEach(report.cashflow12Months) { pt in
+                                    let ratio = pt.amount / maxVal
+                                    VStack(spacing: 4) {
+                                        Text(shortAmount(pt.amount))
+                                            .font(.system(size: 9.5).monospacedDigit())
+                                            .foregroundStyle(SPTheme.secondary)
+                                            .lineLimit(1)
+                                        RoundedRectangle(cornerRadius: 5)
+                                            .fill(pt.hasAnnualSpike ? SPTheme.terra : SPTheme.sage)
+                                            .frame(height: max(8, CGFloat(ratio) * 116))
+                                        Text(pt.label).font(.system(size: 10)).foregroundStyle(SPTheme.muted)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .help("\(pt.label)：\(store.formatDisplay(pt.amount))（\(pt.itemCount) 笔）")
                                 }
-                                .frame(maxWidth: .infinity)
-                                .help("\(pt.label)：\(store.formatDisplay(pt.amount))（\(pt.itemCount) 笔）")
                             }
+                            .frame(height: 156, alignment: .bottom)
                         }
-                        .frame(height: 156, alignment: .bottom)
                     }
                     .frame(maxWidth: .infinity)
                     .spCard(padding: 16)
@@ -415,10 +612,14 @@ private struct SubscriptionAnalyticsSection: View {
                         HStack {
                             Text("支出构成拆解").font(.system(size: 13.5, weight: .bold)).foregroundStyle(SPTheme.text)
                             Spacer()
-                            SPSegmentedControl(selection: $store.breakdownDimension, titles: ["分类", "渠道", "周期", "币种"])
+                            SPSegmentedControl(
+                                selection: $store.breakdownDimension,
+                                titles: ["分类", "渠道", "周期", "币种", "单项"],
+                                horizontalPadding: 9
+                            )
                         }
 
-                        let rows = activeBreakdownRows
+                        let rows = activeBreakdownRows(for: report)
                         let mult = store.analyticsPeriodMode == 1 ? 12.0 : 1.0
                         if rows.isEmpty {
                             Text("暂无生效订阅数据").font(.system(size: 12)).foregroundStyle(SPTheme.muted).padding(.vertical, 20)
@@ -427,8 +628,10 @@ private struct SubscriptionAnalyticsSection: View {
                                 ForEach(Array(rows.enumerated()), id: \.element.id) { idx, row in
                                     VStack(alignment: .leading, spacing: 4) {
                                         HStack {
-                                            Text("\(row.title)（\(row.count) 项）")
-                                                .font(.system(size: 11.5, weight: .medium)).foregroundStyle(SPTheme.text)
+                                            Text(store.breakdownDimension == 4 ? row.title : "\(row.title)（\(row.count) 项）")
+                                                .font(.system(size: 11.5, weight: .medium))
+                                                .foregroundStyle(SPTheme.text)
+                                                .lineLimit(1)
                                             Spacer()
                                             Text("\(store.formatDisplay(row.amount * mult)) (\(Int((row.share * 100).rounded()))%)")
                                                 .font(.system(size: 11.5, weight: .bold).monospacedDigit()).foregroundStyle(SPTheme.text)
@@ -439,7 +642,7 @@ private struct SubscriptionAnalyticsSection: View {
                             }
                         }
                     }
-                    .frame(width: 360)
+                    .frame(width: 380)
                     .spCard(padding: 16)
                 }
             }
@@ -447,17 +650,58 @@ private struct SubscriptionAnalyticsSection: View {
         }
     }
 
+    private func filterMenu(
+        prefix: String,
+        selection: String,
+        options: [String],
+        onSelect: @escaping (String) -> Void
+    ) -> some View {
+        let active = selection != "全部"
+        return Menu {
+            ForEach(options, id: \.self) { opt in
+                Button {
+                    onSelect(opt)
+                } label: {
+                    if opt == selection {
+                        Label(opt, systemImage: "checkmark")
+                    } else {
+                        Text(opt)
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Text("\(prefix)：\(selection)")
+                    .font(.system(size: 11.5, weight: active ? .semibold : .medium))
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9))
+            }
+            .fixedSize()
+            .foregroundStyle(active ? SPTheme.sageDeep : SPTheme.text)
+            .padding(.horizontal, 11)
+            .frame(height: 29)
+            .background(active ? SPTheme.sageTint : SPTheme.surface, in: RoundedRectangle(cornerRadius: 9))
+            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(active ? SPTheme.accentBorder : SPTheme.border))
+            .shadow(color: SPTheme.cardShadow, radius: 2, y: 1)
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .fixedSize()
+    }
+
     private func naturalColor(at idx: Int) -> Color {
         let palette = [SPTheme.sage, SPTheme.terra, SPTheme.slate, SPTheme.ochre, SPTheme.muted]
         return palette[idx % palette.count]
     }
 
-    private var activeBreakdownRows: [SpendBreakdownRow] {
+    private func activeBreakdownRows(for report: SubscriptionAnalyticsReport) -> [SpendBreakdownRow] {
         switch store.breakdownDimension {
         case 0: report.byCategory
         case 1: report.byChannel
         case 2: report.byCycle
-        default: report.byCurrency
+        case 3: report.byCurrency
+        default: report.bySubscription
         }
     }
 
@@ -606,8 +850,47 @@ struct SubPulseSettingsView: View {
 
 struct SubscriptionEditorSheet: View {
     @ObservedObject var model: SubscriptionEditorModel
+    let displayCurrency: String
+    let exchangeRates: ExchangeRateSnapshot
     let onSave: () -> Void
     let onCancel: () -> Void
+
+    private var amountFieldTitle: String {
+        switch model.splitMode {
+        case .none: return "金额"
+        case .equal: return "订阅总价（按人数均分）"
+        case .custom: return "订阅总价（可留空，以个人实付为准）"
+        }
+    }
+
+    private var resolvedCustomDays: Int? {
+        model.cycle == .customDays ? max(1, Int(model.customDaysText) ?? 30) : nil
+    }
+
+    private func convertedPreviewSuffix(amount: Double, currencyCode: String) -> String {
+        let converted = exchangeRates.convert(amount: amount, from: currencyCode, to: displayCurrency)
+        if model.cycle == .oneTime {
+            return "折合 \(ExchangeRateSnapshot.format(amount: converted, currencyCode: displayCurrency))"
+        }
+        let monthly = converted * model.cycle.monthlyMultiplier(customDays: resolvedCustomDays)
+        return "折合 \(ExchangeRateSnapshot.format(amount: monthly, currencyCode: displayCurrency))/月"
+    }
+
+    private var customSplitPreviewText: String? {
+        guard let share = model.parsedCustomSplitAmount else { return nil }
+        let effCurr = model.resolvedEffectiveCurrencyCode
+        let shareStr = ExchangeRateSnapshot.format(amount: share, currencyCode: effCurr)
+        let convertedSuffix = convertedPreviewSuffix(amount: share, currencyCode: effCurr)
+        if let total = model.parsedTotalAmount, total > 0 {
+            let totalStr = ExchangeRateSnapshot.format(amount: total, currencyCode: model.resolvedCurrencyCode)
+            if effCurr == model.resolvedCurrencyCode {
+                let pct = Int(((share / total) * 100).rounded())
+                return "总价 \(totalStr) · 个人实付 \(shareStr)（占 \(pct)%）· \(convertedSuffix)"
+            }
+            return "原订阅总价 \(totalStr) \(model.resolvedCurrencyCode) · 个人实付 \(shareStr) \(effCurr) · \(convertedSuffix)"
+        }
+        return "个人实付 \(shareStr) \(effCurr) · \(convertedSuffix)"
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -656,7 +939,7 @@ struct SubscriptionEditorSheet: View {
                         }
 
                         HStack(spacing: 10) {
-                            editorField("金额") {
+                            editorField(amountFieldTitle) {
                                 TextField("20.00", text: $model.amountText).textFieldStyle(.roundedBorder)
                             }
                             editorField("币种（自选）") {
@@ -735,10 +1018,13 @@ struct SubscriptionEditorSheet: View {
 
                     VStack(alignment: .leading, spacing: 10) {
                         Button { model.showOptional.toggle() } label: {
-                            HStack {
+                            HStack(spacing: 8) {
                                 Text("更多信息（全部非必填：渠道 / 登录账号 / 备注 / 拼车分摊）")
                                     .font(.system(size: 12, weight: .semibold)).foregroundStyle(SPTheme.text)
                                 Spacer()
+                                if model.splitMode != .none && !model.showOptional {
+                                    SPTag(text: model.splitMode.title, fg: SPTheme.sageDeep, bg: SPTheme.sageTint)
+                                }
                                 Image(systemName: model.showOptional ? "chevron.up" : "chevron.down")
                                     .font(.system(size: 11)).foregroundStyle(SPTheme.secondary)
                             }
@@ -764,6 +1050,70 @@ struct SubscriptionEditorSheet: View {
                                 }
                             }
 
+                            VStack(alignment: .leading, spacing: 9) {
+                                HStack {
+                                    Text("拼车分摊")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(SPTheme.text)
+                                    Spacer()
+                                    SPSegmentedControl(
+                                        selection: $model.splitModeIndex,
+                                        titles: ["不拆分", "按人数均分", "自定义实付"],
+                                        horizontalPadding: 10
+                                    )
+                                }
+
+                                if model.splitMode == .none && model.channel == .sharedGroup {
+                                    Text("已选拼车渠道：若上方填的是车队总价，可切换到「按人数均分」或「自定义实付」；若上方已填个人实付则保持「不拆分」。")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(SPTheme.muted)
+                                } else if model.splitMode == .equal {
+                                    HStack {
+                                        Stepper("拼车人数：\(model.splitCount) 人", value: $model.splitCount, in: 2...20)
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(SPTheme.text)
+                                        Spacer()
+                                        if let share = model.previewEffectiveAmount {
+                                            let shareStr = ExchangeRateSnapshot.format(amount: share, currencyCode: model.resolvedCurrencyCode)
+                                            SPTag(text: "人均 \(shareStr)", fg: SPTheme.sageDeep, bg: SPTheme.sageTint)
+                                        }
+                                    }
+                                    if let total = model.parsedTotalAmount, let share = model.previewEffectiveAmount {
+                                        let totalStr = ExchangeRateSnapshot.format(amount: total, currencyCode: model.resolvedCurrencyCode)
+                                        let shareStr = ExchangeRateSnapshot.format(amount: share, currencyCode: model.resolvedCurrencyCode)
+                                        let suffix = convertedPreviewSuffix(amount: share, currencyCode: model.resolvedCurrencyCode)
+                                        Text("总价 \(totalStr) ÷ \(model.splitCount) 人 = 个人实付 \(shareStr) · \(suffix)")
+                                            .font(.system(size: 10.5).monospacedDigit())
+                                            .foregroundStyle(SPTheme.sageDeep)
+                                    }
+                                } else if model.splitMode == .custom {
+                                    HStack(spacing: 10) {
+                                        editorField("个人实付金额（必填）") {
+                                            TextField("例如：35.00", text: $model.customSplitAmountText).textFieldStyle(.roundedBorder)
+                                        }
+                                        editorField("实付币种") {
+                                            Picker("", selection: $model.customSplitCurrencyCode) {
+                                                Text("同订阅币种 (\(model.resolvedCurrencyCode))").tag("")
+                                                ForEach(CurrencyOption.common) { opt in
+                                                    Text("\(opt.code) \(opt.name)").tag(opt.code)
+                                                }
+                                            }.labelsHidden()
+                                        }.frame(width: 150)
+                                    }
+                                    Stepper("拼车总人数（记录用）：\(model.splitCount) 人", value: $model.splitCount, in: 1...20)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(SPTheme.text)
+                                    if let preview = customSplitPreviewText {
+                                        Text(preview)
+                                            .font(.system(size: 10.5).monospacedDigit())
+                                            .foregroundStyle(SPTheme.sageDeep)
+                                    }
+                                }
+                            }
+                            .padding(11)
+                            .background(SPTheme.bg, in: RoundedRectangle(cornerRadius: 10))
+                            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(SPTheme.border))
+
                             HStack(spacing: 10) {
                                 editorField("登录方式") {
                                     Picker("", selection: Binding(
@@ -783,13 +1133,8 @@ struct SubscriptionEditorSheet: View {
                                 TextField("例如：绑卡尾号、土区礼品卡、退订注意事项", text: $model.note).textFieldStyle(.roundedBorder)
                             }
 
-                            HStack(spacing: 10) {
-                                editorField("支付方式") {
-                                    TextField("Visa / 支付宝 / Apple Pay", text: $model.paymentMethod).textFieldStyle(.roundedBorder)
-                                }
-                                editorField("拼车分摊人数") {
-                                    Stepper("\(model.splitCount) 人", value: $model.splitCount, in: 1...20)
-                                }.frame(width: 120)
+                            editorField("支付方式") {
+                                TextField("Visa / 支付宝 / Apple Pay", text: $model.paymentMethod).textFieldStyle(.roundedBorder)
                             }
 
                             editorField("退订 / 管理链接") {
@@ -820,7 +1165,7 @@ struct SubscriptionEditorSheet: View {
                 .padding(18)
             }
         }
-        .frame(width: 520, height: 570)
+        .frame(width: 520, height: 590)
         .background(SPTheme.bg)
         .preferredColorScheme(.light)
     }

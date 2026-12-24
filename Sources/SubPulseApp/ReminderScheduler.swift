@@ -78,10 +78,11 @@ final class ReminderScheduler {
                 amount: item.convertedEffectiveAmount(in: displayCurrency, rates: rates),
                 currencyCode: displayCurrency
             )
-            let origAmt = ExchangeRateSnapshot.format(amount: item.effectiveAmount, currencyCode: item.currencyCode)
+            let origAmt = ExchangeRateSnapshot.format(amount: item.effectiveAmount, currencyCode: item.effectiveCurrencyCode)
             let dateStr = dateFormatter.string(from: targetDate)
             let dayText = leadDays == 0 ? "今日" : "\(leadDays) 天后（\(dateStr)）"
-            var body = "将于\(dayText)扣费 \(displayAmt)（原价 \(origAmt) \(item.currencyCode) / \(item.cycleBadge)）"
+            let priceLabel = item.isSharedSplit ? "实付" : "原价"
+            var body = "将于\(dayText)扣费 \(displayAmt)（\(priceLabel) \(origAmt) \(item.effectiveCurrencyCode) / \(item.cycleBadge)）"
             if let ch = item.displayChannel {
                 body += " · \(ch)"
             }

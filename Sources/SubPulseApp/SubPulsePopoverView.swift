@@ -11,7 +11,7 @@ struct SubPulsePopoverView: View {
     private var upcomingItems: [SubscriptionItem] {
         store.subscriptions
             .filter { !$0.isPaused }
-            .sorted { $0.daysUntilRenewal() < $1.daysUntilRenewal() }
+            .sorted { $0.daysUntilRenewal(reference: store.currentDate) < $1.daysUntilRenewal(reference: store.currentDate) }
             .prefix(5)
             .map { $0 }
     }
@@ -98,7 +98,7 @@ struct SubPulsePopoverView: View {
                 } else {
                     VStack(spacing: 6) {
                         ForEach(upcomingItems) { item in
-                            let days = item.daysUntilRenewal()
+                            let days = item.daysUntilRenewal(reference: store.currentDate)
                             let monthly = item.monthlyEquivalent(in: store.displayCurrency, rates: store.exchangeRates)
                             HStack(spacing: 9) {
                                 SubscriptionBrandIconView(item: item, size: 28)

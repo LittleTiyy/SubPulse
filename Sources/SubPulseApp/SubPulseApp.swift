@@ -16,8 +16,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     private var statusItem: NSStatusItem?
     private let popover = NSPopover()
     private var dashboardWindow: NSWindow?
-    private var cancellable: AnyCancellable?
-    private var clickMonitor: Any?
+    private var cancellables: Set<AnyCancellable> = []
+    private var notificationObservers: [(NotificationCenter, NSObjectProtocol)] = []
+    private var globalClickMonitor: Any?
+    private var localClickMonitor: Any?
     private var pendingSingleClick: DispatchWorkItem?
     private var lastLeftClickAt: Date = .distantPast
 
@@ -29,9 +31,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         setupStatusItem()
         setupPopover()
 
-        cancellable = store.objectWillChange
-            .debounce(for: .milliseconds(50), scheduler: RunLoop.main)
-            .sink { [weak self] _ in self?.updateStatusButton() }
+        Publishers.MergeMany(
+            store.$subscriptions.map { _ in () }.eraseToAnyPublisher(),
+            store.$displayCurrency.map { _ in () }.eraseToAnyPublisher(),
+            store.$exchangeRates.map { _ in () }.eraseToAnyPublisher(),
+            store.$privacyMode.map { _ in () }.eraseToAnyPublisher(),
+            store.$showAmountInMenuBar.map { _ in () }.eraseToAnyPublisher(),
+            store.$currentDate.map { _ in () }.eraseToAnyPublisher()
+        )
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] in self?.updateStatusButton() }
+        .store(in: &cancellables)
+
+        notificationObservers.append((
+            NotificationCenter.default,
+            NotificationCenter.default.addObserver(
+                forName: .NSCalendarDayChanged,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleEnvironmentRefresh()
+                }
+            }
+        ))
+        notificationObservers.append((
+            NSWorkspace.shared.notificationCenter,
+            NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleEnvironmentRefresh()
+                }
+            }
+        ))
 
         updateStatusButton()
         Task {
@@ -64,12 +99,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         if popover.isShown { popover.performClose(nil) }
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        stopOutsideClickMonitor()
+        for (center, token) in notificationObservers {
+            center.removeObserver(token)
+        }
+        notificationObservers.removeAll()
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    private func handleEnvironmentRefresh() {
+        store.refreshNow()
+        updateStatusButton()
+        Task {
+            await store.refreshRatesIfStale()
+            store.scheduleReminderSync()
+        }
+    }
+
     private func setupStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
             button.target = self
             button.action = #selector(handleStatusClick(_:))
-            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            button.sendAction(on: [.leftMouseDown, .rightMouseUp])
         }
         statusItem = item
     }
@@ -91,34 +147,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     }
 
     private func setupPopover() {
-        popover.behavior = .transient
+        popover.behavior = .applicationDefined
         popover.delegate = self
         popover.appearance = NSAppearance(named: .aqua)
-        let hosting = NSHostingView(
-            rootView: SubPulsePopoverView(
-                store: store,
-                onOpenDashboard: { [weak self] tab in
-                    self?.popover.performClose(nil)
-                    self?.store.showSettings = false
-                    self?.showDashboard(tab: tab)
-                },
-                onQuickAdd: { [weak self] in
-                    self?.popover.performClose(nil)
-                    self?.store.showSettings = false
-                    self?.showDashboard(tab: 0)
-                    self?.store.openNewEditor()
-                },
-                onOpenSettings: { [weak self] in
-                    self?.popover.performClose(nil)
-                    self?.store.showSettings = true
-                    self?.showDashboard(tab: nil)
-                }
-            )
-        )
-        let vc = NSViewController()
-        vc.view = hosting
-        popover.contentViewController = vc
         popover.contentSize = NSSize(width: 326, height: 470)
+    }
+
+    private func makePopoverController() -> NSHostingController<SubPulsePopoverView> {
+        let rootView = SubPulsePopoverView(
+            store: store,
+            onOpenDashboard: { [weak self] tab in
+                self?.popover.performClose(nil)
+                self?.store.showSettings = false
+                self?.showDashboard(tab: tab)
+            },
+            onQuickAdd: { [weak self] in
+                self?.popover.performClose(nil)
+                self?.store.showSettings = false
+                self?.showDashboard(tab: 0)
+                self?.store.openNewEditor()
+            },
+            onOpenSettings: { [weak self] in
+                self?.popover.performClose(nil)
+                self?.store.showSettings = true
+                self?.showDashboard(tab: nil)
+            }
+        )
+        let hc = NSHostingController(rootView: rootView)
+        hc.sizingOptions = [.preferredContentSize]
+        return hc
     }
 
     @objc private func handleStatusClick(_ sender: NSStatusBarButton) {
@@ -128,16 +185,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         }
         if event.type == .rightMouseUp || event.modifierFlags.contains(.control) {
             pendingSingleClick?.cancel()
+            pendingSingleClick = nil
+            lastLeftClickAt = .distantPast
             if popover.isShown { popover.performClose(nil) }
             showContextMenu(from: sender)
             return
         }
 
-        // Left-click: distinguish double-click (open full dashboard) vs single-click (toggle popover)
+        // Left-click: use native clickCount AND system doubleClickInterval fallback
         let now = Date()
-        if event.clickCount >= 2 || now.timeIntervalSince(lastLeftClickAt) < 0.28 {
+        let doubleClickWindow = max(0.45, NSEvent.doubleClickInterval)
+        let isDoubleClick = event.clickCount >= 2 || now.timeIntervalSince(lastLeftClickAt) <= doubleClickWindow
+
+        if isDoubleClick {
             pendingSingleClick?.cancel()
+            pendingSingleClick = nil
             lastLeftClickAt = .distantPast
+            sender.highlight(false)
             if popover.isShown { popover.performClose(nil) }
             store.showSettings = false
             showDashboard(tab: 0)
@@ -146,40 +210,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
 
         lastLeftClickAt = now
         pendingSingleClick?.cancel()
+        let singleClickDelay = min(0.28, doubleClickWindow * 0.6)
         let work = DispatchWorkItem { [weak self, weak sender] in
             guard let self, let sender else { return }
+            self.pendingSingleClick = nil
             self.togglePopover(sender)
         }
         pendingSingleClick = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + singleClickDelay, execute: work)
     }
 
     private func togglePopover(_ sender: NSStatusBarButton) {
         if popover.isShown {
             popover.performClose(nil)
         } else {
-            if let view = popover.contentViewController?.view {
-                let fitting = view.fittingSize
-                popover.contentSize = NSSize(width: 326, height: min(580, max(320, fitting.height)))
-            }
+            store.refreshNow()
+            let hc = makePopoverController()
+            popover.contentViewController = hc
+            hc.view.frame = NSRect(x: 0, y: 0, width: 326, height: 470)
+            hc.view.layoutSubtreeIfNeeded()
+            let fitting = hc.view.fittingSize
+            popover.contentSize = NSSize(width: 326, height: min(580, max(320, fitting.height)))
             NSApp.activate(ignoringOtherApps: true)
             popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
             popover.contentViewController?.view.window?.makeKeyAndOrderFront(nil)
             startOutsideClickMonitor()
+            Task { await store.refreshRatesIfStale() }
         }
     }
 
     private func startOutsideClickMonitor() {
         stopOutsideClickMonitor()
-        clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             Task { @MainActor in
-                if self?.popover.isShown == true { self?.popover.performClose(nil) }
+                guard let self, self.popover.isShown else { return }
+                if let buttonWindow = self.statusItem?.button?.window,
+                   buttonWindow.frame.contains(NSEvent.mouseLocation) {
+                    return
+                }
+                self.popover.performClose(nil)
             }
+        }
+        localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            guard let self, self.popover.isShown else { return event }
+            let popoverWindow = self.popover.contentViewController?.view.window
+            let buttonWindow = self.statusItem?.button?.window
+            if let eventWindow = event.window,
+               eventWindow !== popoverWindow,
+               eventWindow !== buttonWindow {
+                self.popover.performClose(nil)
+            }
+            return event
         }
     }
 
     private func stopOutsideClickMonitor() {
-        if let m = clickMonitor { NSEvent.removeMonitor(m); clickMonitor = nil }
+        if let m = globalClickMonitor { NSEvent.removeMonitor(m); globalClickMonitor = nil }
+        if let m = localClickMonitor { NSEvent.removeMonitor(m); localClickMonitor = nil }
     }
 
     func popoverDidClose(_ notification: Notification) { stopOutsideClickMonitor() }
@@ -222,10 +309,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     @objc private func menuQuit() { NSApplication.shared.terminate(nil) }
 
     private func showDashboard(tab: Int?) {
+        store.refreshNow()
+        Task { await store.refreshRatesIfStale() }
         if let tab { store.selectedTab = tab }
         if let win = dashboardWindow {
-            NSApp.activate(ignoringOtherApps: true)
-            win.makeKeyAndOrderFront(nil)
+            activateAndShow(win)
             return
         }
         let hosting = NSHostingController(rootView: SubPulseDashboardView(store: store))
@@ -241,11 +329,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         win.appearance = NSAppearance(named: .aqua)
         win.backgroundColor = NSColor(red: 244/255, green: 241/255, blue: 234/255, alpha: 1)
         win.minSize = NSSize(width: 780, height: 560)
+        win.collectionBehavior.insert(.moveToActiveSpace)
         win.contentViewController = hosting
         win.center()
         win.isReleasedWhenClosed = false
         dashboardWindow = win
+        activateAndShow(win)
+    }
+
+    private func activateAndShow(_ win: NSWindow) {
+        if win.isMiniaturized { win.deminiaturize(nil) }
+        NSRunningApplication.current.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
         NSApp.activate(ignoringOtherApps: true)
         win.makeKeyAndOrderFront(nil)
+        win.orderFrontRegardless()
     }
 }

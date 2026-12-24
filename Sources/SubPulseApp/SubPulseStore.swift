@@ -34,6 +34,7 @@ final class SubPulseStore: ObservableObject {
     @Published var launchAtLogin: Bool = false
     @Published var manualOverrides: [String: Double] = [:]
     @Published var statusMessage: String?
+    @Published var currentDate: Date = Date()
 
     // UI State
     @Published var selectedTab = 0          // 0 = 订阅列表, 1 = 账单分析
@@ -42,7 +43,12 @@ final class SubPulseStore: ObservableObject {
     @Published var categoryFilter = "全部"
     @Published var channelFilter = "全部"
     @Published var analyticsPeriodMode = 0  // 0 = 月账单, 1 = 年账单
-    @Published var breakdownDimension = 0   // 0 = 分类, 1 = 渠道, 2 = 周期, 3 = 币种
+    @Published var breakdownDimension = 0   // 0 = 分类, 1 = 渠道, 2 = 周期, 3 = 币种, 4 = 单项
+    @Published var analyticsCategoryFilter = "全部"
+    @Published var analyticsChannelFilter = "全部"
+    @Published var analyticsCycleFilter = "全部"
+    @Published var analyticsExcludedIDs: Set<UUID> = []
+    @Published var showAnalyticsFilterPanel = false
     @Published var showEditor = false
     @Published var editorModel = SubscriptionEditorModel()
 
@@ -68,13 +74,92 @@ final class SubPulseStore: ObservableObject {
         exchangeRates = await ExchangeRateService.fetchLatest(existingOverrides: manualOverrides)
     }
 
-    func analytics(now: Date = Date()) -> SubscriptionAnalyticsReport {
+    func refreshNow() {
+        currentDate = Date()
+    }
+
+    func analytics(now: Date? = nil) -> SubscriptionAnalyticsReport {
         SubscriptionAnalyticsReport.build(
             items: subscriptions,
             displayCurrency: displayCurrency,
             rates: exchangeRates,
-            now: now
+            now: now ?? currentDate
         )
+    }
+
+    var activeSubscriptions: [SubscriptionItem] {
+        subscriptions.filter { !$0.isPaused }
+    }
+
+    var analyticsDimensionMatchedItems: [SubscriptionItem] {
+        activeSubscriptions.filter { item in
+            if analyticsCategoryFilter != "全部", item.category.title != analyticsCategoryFilter { return false }
+            if analyticsChannelFilter != "全部", (item.displayChannel ?? "未填写渠道") != analyticsChannelFilter { return false }
+            if analyticsCycleFilter != "全部", item.cycle.title != analyticsCycleFilter { return false }
+            return true
+        }.sorted { lhs, rhs in
+            let lv = lhs.monthlyEquivalent(in: displayCurrency, rates: exchangeRates)
+            let rv = rhs.monthlyEquivalent(in: displayCurrency, rates: exchangeRates)
+            if abs(lv - rv) > 0.0001 { return lv > rv }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        }
+    }
+
+    var analyticsFilteredItems: [SubscriptionItem] {
+        analyticsDimensionMatchedItems.filter { !analyticsExcludedIDs.contains($0.id) }
+    }
+
+    var isAnalyticsFiltered: Bool {
+        analyticsCategoryFilter != "全部"
+            || analyticsChannelFilter != "全部"
+            || analyticsCycleFilter != "全部"
+            || analyticsDimensionMatchedItems.contains { analyticsExcludedIDs.contains($0.id) }
+    }
+
+    func filteredAnalytics(now: Date? = nil) -> SubscriptionAnalyticsReport {
+        SubscriptionAnalyticsReport.build(
+            items: analyticsFilteredItems,
+            displayCurrency: displayCurrency,
+            rates: exchangeRates,
+            now: now ?? currentDate
+        )
+    }
+
+    func isIncludedInAnalytics(_ id: UUID) -> Bool {
+        !analyticsExcludedIDs.contains(id)
+    }
+
+    func toggleAnalyticsSelection(_ id: UUID) {
+        if analyticsExcludedIDs.contains(id) {
+            analyticsExcludedIDs.remove(id)
+        } else {
+            analyticsExcludedIDs.insert(id)
+        }
+    }
+
+    func selectAllAnalyticsCandidates() {
+        for item in analyticsDimensionMatchedItems {
+            analyticsExcludedIDs.remove(item.id)
+        }
+    }
+
+    func clearAllAnalyticsCandidates() {
+        for item in analyticsDimensionMatchedItems {
+            analyticsExcludedIDs.insert(item.id)
+        }
+    }
+
+    func invertAnalyticsCandidates() {
+        for item in analyticsDimensionMatchedItems {
+            toggleAnalyticsSelection(item.id)
+        }
+    }
+
+    func resetAnalyticsFilters() {
+        analyticsCategoryFilter = "全部"
+        analyticsChannelFilter = "全部"
+        analyticsCycleFilter = "全部"
+        analyticsExcludedIDs.removeAll()
     }
 
     func openNewEditor() {
@@ -104,7 +189,11 @@ final class SubPulseStore: ObservableObject {
         subscriptions[idx] = copy; persist()
     }
 
-    func delete(_ id: UUID) { subscriptions.removeAll { $0.id == id }; persist() }
+    func delete(_ id: UUID) {
+        subscriptions.removeAll { $0.id == id }
+        analyticsExcludedIDs.remove(id)
+        persist()
+    }
 
     func togglePaused(_ id: UUID) {
         guard let idx = subscriptions.firstIndex(where: { $0.id == id }) else { return }
@@ -236,6 +325,15 @@ final class SubscriptionEditorModel: ObservableObject {
     @Published var loginAccount = ""
     @Published var paymentMethod = ""
     @Published var splitCount = 1
+    @Published var splitModeIndex = 0 {
+        didSet {
+            if oldValue == 0 && splitModeIndex != 0 && splitCount < 2 {
+                splitCount = 2
+            }
+        }
+    }
+    @Published var customSplitAmountText = ""
+    @Published var customSplitCurrencyCode = ""
     @Published var manageURL = ""
     @Published var note = ""
     @Published var brandColorHex = ""
@@ -243,11 +341,77 @@ final class SubscriptionEditorModel: ObservableObject {
     var isEditing: Bool { editingID != nil }
     var useCustomCurrency: Bool { currencyCode == "__CUSTOM__" }
 
+    var splitMode: SplitMode {
+        switch splitModeIndex {
+        case 1: return .equal
+        case 2: return .custom
+        default: return .none
+        }
+    }
+
+    var resolvedCurrencyCode: String {
+        if useCustomCurrency {
+            let trimmed = customCurrency.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            return trimmed.isEmpty ? "USD" : trimmed
+        }
+        return currencyCode
+    }
+
+    var resolvedEffectiveCurrencyCode: String {
+        if splitMode == .custom && !customSplitCurrencyCode.isEmpty {
+            return customSplitCurrencyCode
+        }
+        return resolvedCurrencyCode
+    }
+
+    var parsedTotalAmount: Double? {
+        let trimmed = amountText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let value = Double(trimmed), value.isFinite, value >= 0 else { return nil }
+        return value
+    }
+
+    var parsedCustomSplitAmount: Double? {
+        let trimmed = customSplitAmountText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let value = Double(trimmed), value.isFinite, value >= 0 else { return nil }
+        return value
+    }
+
+    var previewEffectiveAmount: Double? {
+        switch splitMode {
+        case .none:
+            return parsedTotalAmount
+        case .equal:
+            return parsedTotalAmount.map { $0 / Double(max(1, splitCount)) }
+        case .custom:
+            return parsedCustomSplitAmount
+        }
+    }
+
+    private func formatNumericInput(_ value: Double) -> String {
+        if value.isFinite && value.rounded() == value && abs(value) < 1e9 {
+            return String(Int(value))
+        }
+        return String(value)
+    }
+
     var isValid: Bool {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let amt = Double(amountText.trimmingCharacters(in: .whitespacesAndNewlines)), amt >= 0 else { return false }
-        if useCustomCurrency { return !customCurrency.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        return true
+        guard !trimmed.isEmpty else { return false }
+        if useCustomCurrency && customCurrency.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return false
+        }
+        switch splitMode {
+        case .none:
+            return parsedTotalAmount != nil
+        case .equal:
+            return parsedTotalAmount != nil && splitCount >= 2
+        case .custom:
+            let totalTrimmed = amountText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !totalTrimmed.isEmpty && parsedTotalAmount == nil {
+                return false
+            }
+            return parsedCustomSplitAmount != nil
+        }
     }
 
     var resolvedNextBillingDate: Date {
@@ -266,12 +430,15 @@ final class SubscriptionEditorModel: ObservableObject {
         dateInputMode = 0; startDate = Date(); nextBillingDate = Date(); iconKey = ""; category = .ai
         showOptional = false; autoRenew = true; isTrial = false; reminderDaysBefore = 3
         channel = nil; customChannelName = ""; loginMethod = nil; loginAccount = ""
-        paymentMethod = ""; splitCount = 1; manageURL = ""; note = ""; brandColorHex = ""
+        paymentMethod = ""; splitModeIndex = 0; splitCount = 1; customSplitAmountText = ""; customSplitCurrencyCode = ""
+        manageURL = ""; note = ""; brandColorHex = ""
     }
 
     func load(_ item: SubscriptionItem) {
         editingID = item.id; createdAt = item.createdAt; isPaused = item.isPaused
-        name = item.name; amountText = String(item.amount)
+        name = item.name
+        let mode = item.resolvedSplitMode
+        amountText = (mode == .custom && item.amount == 0) ? "" : formatNumericInput(item.amount)
         if CurrencyOption.common.contains(where: { $0.code == item.currencyCode }) {
             currencyCode = item.currencyCode; customCurrency = ""
         } else {
@@ -286,10 +453,22 @@ final class SubscriptionEditorModel: ObservableObject {
         autoRenew = item.autoRenew; isTrial = item.isTrial; reminderDaysBefore = item.reminderDaysBefore
         channel = item.channel; customChannelName = item.customChannelName ?? ""
         loginMethod = item.loginMethod; loginAccount = item.loginAccount ?? ""
-        paymentMethod = item.paymentMethod ?? ""; splitCount = item.splitCount
+        paymentMethod = item.paymentMethod ?? ""
+        switch mode {
+        case .none: splitModeIndex = 0
+        case .equal: splitModeIndex = 1
+        case .custom: splitModeIndex = 2
+        }
+        splitCount = item.splitCount
+        customSplitAmountText = item.customSplitAmount.map(formatNumericInput) ?? ""
+        if let c = item.customSplitCurrencyCode, !c.isEmpty, c != item.currencyCode {
+            customSplitCurrencyCode = c
+        } else {
+            customSplitCurrencyCode = ""
+        }
         manageURL = item.manageURL ?? ""; note = item.note ?? ""
         brandColorHex = item.brandColorHex ?? ""
-        showOptional = item.channel != nil || item.loginMethod != nil || item.trimmedNote != nil
+        showOptional = item.channel != nil || item.loginMethod != nil || item.trimmedNote != nil || item.isSharedSplit
     }
 
     func applyPreset(_ preset: SubscriptionPreset) {
@@ -303,8 +482,13 @@ final class SubscriptionEditorModel: ObservableObject {
         let finalCurrency = useCustomCurrency
             ? customCurrency.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
             : currencyCode
-        let amt = Double(amountText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        let amt = parsedTotalAmount ?? 0
         let customDays = cycle == .customDays ? max(1, Int(customDaysText) ?? 30) : nil
+        let effectiveSplitCount = splitMode == .none ? 1 : max(1, splitCount)
+        let customAmt = splitMode == .custom ? parsedCustomSplitAmount : nil
+        let customCurr = (splitMode == .custom && !customSplitCurrencyCode.isEmpty && customSplitCurrencyCode != finalCurrency)
+            ? customSplitCurrencyCode
+            : nil
 
         return SubscriptionItem(
             id: editingID ?? UUID(),
@@ -325,7 +509,10 @@ final class SubscriptionEditorModel: ObservableObject {
             loginMethod: loginMethod,
             loginAccount: loginAccount.isEmpty ? nil : loginAccount,
             paymentMethod: paymentMethod.isEmpty ? nil : paymentMethod,
-            splitCount: splitCount,
+            splitCount: effectiveSplitCount,
+            splitMode: splitMode,
+            customSplitAmount: customAmt,
+            customSplitCurrencyCode: customCurr,
             manageURL: manageURL.isEmpty ? nil : manageURL,
             note: note.isEmpty ? nil : note,
             brandColorHex: brandColorHex.isEmpty ? nil : brandColorHex,

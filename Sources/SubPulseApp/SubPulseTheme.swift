@@ -130,6 +130,7 @@ struct SPChipButton: View {
 struct SPSegmentedControl: View {
     @Binding var selection: Int
     let titles: [String]
+    var horizontalPadding: CGFloat = 14
 
     var body: some View {
         HStack(spacing: 2) {
@@ -137,8 +138,9 @@ struct SPSegmentedControl: View {
                 Button { selection = idx } label: {
                     Text(title)
                         .font(.system(size: 12, weight: selection == idx ? .semibold : .medium))
+                        .lineLimit(1)
                         .foregroundStyle(selection == idx ? SPTheme.text : SPTheme.secondary)
-                        .padding(.horizontal, 14)
+                        .padding(.horizontal, horizontalPadding)
                         .frame(height: 28)
                         .background(selection == idx ? SPTheme.surface : .clear, in: RoundedRectangle(cornerRadius: 8))
                         .shadow(color: selection == idx ? SPTheme.cardShadow : .clear, radius: 3, y: 1)
